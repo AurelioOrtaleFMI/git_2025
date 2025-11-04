@@ -1,0 +1,449 @@
+---
+title: "Exon–Exon Junction smFISH Designer"
+format:
+  html:
+    toc: true
+    theme: pulse
+    embed-resources: true
+engine: jupyter
+jupyter: q312
+execute:
+  echo: true
+  warning: false
+---
+
+# 0) Imports & small helpers
+
+```{python}
+#| tags: [parameters]
+# Defaults (overridable via `quarto render -P key:value`)
+fasta_path = "Data/Homo_sapiens_ENST00000357033_9_sequence-4_DMD203.fa"
+transcript = None          # None → auto-pick if only one in FASTA
+probe_flank = 25           # 25+25 → 50-mer across junction
+mv_mM = 300.0              # ~2× SSC
+dv_mM = 0.0
+dntp_mM = 0.0
+dna_nM = 2.0               # per-probe nM
+delta_threshold = 12.0     # ΔTm cutoff for “safe” junctions
+db_prefix = "/Users/Ortaaure/Desktop/CodingProject/GitHubRepo/Quarto_test/Exon-ExonJunction/Data/chroms/short/all_chr.fa"
+
+# Read Quarto parameters (Papermill style) into a simple dict
+CFG = dict(
+    fasta_path=fasta_path,
+    transcript=transcript,
+    probe_flank=probe_flank,
+    mv_mM=mv_mM,
+    dv_mM=dv_mM,
+    dntp_mM=dntp_mM,
+    dna_nM=dna_nM,
+    delta_threshold=delta_threshold,
+    db_prefix=db_prefix,
+)
+```
+```{python}
+# If needed:
+# !pip install anndata pandas numpy matplotlib primer3-py --quiet
+
+import os, glob, re
+import matplotlib.pyplot as plt
+import pandas as pd
+
+from smfish_io import (
+    load_multi_fasta_structured, obj_to_anndata, search,
+    counts_by_kind, counts_by_transcript_kind,
+    build_junction_anndata, build_ee_probe_anndata,
+    build_ee_vs_ei_tm_anndata, plot_tm_by_junction,
+    delta_table, plot_delta_by_junction,
+    probes_from_ee_probes, analyze_probe_crosshyb,
+    blast_qc_probes
+)
+
+def pick_transcript(obj, prefer=CFG.get("transcript")):
+    """Return a transcript name: explicit if provided, else the only one, else the first."""
+    names = list(obj.transcripts.keys())
+    if prefer and prefer in names:
+        return prefer
+    return names[0] if names else None
+
+def check_blast_db(prefix: str):
+    """Fail fast with a clear message if BLAST DB prefix is wrong."""
+    exts = [".nsq", ".nin", ".nhr", ".00.nsq", ".00.nin", ".00.nhr"]
+    ok = any(os.path.exists(prefix+e) for e in exts) or bool(glob.glob(prefix+".*.nsq"))
+    if not ok:
+        raise FileNotFoundError(
+            f"BLAST DB not found for prefix:\n  {prefix}\n"
+            "Tip: use the EXACT value you gave to `makeblastdb -out` (often includes `.fa`)."
+        )
+```
+
+# Load Fasta -> to Matrix 
+
+```{python}
+obj = load_multi_fasta_structured(CFG["fasta_path"])
+adata = obj_to_anndata(obj)
+
+TX = pick_transcript(obj)  # auto-pick if only one present
+print(f"Loaded {len(obj.transcripts)} transcript(s); using: {TX}")
+print(f"Entries: {adata.n_obs}, features: {adata.n_vars}")
+
+display(counts_by_kind(adata))
+display(counts_by_transcript_kind(adata).head(10))
+```
+
+# Junction windows (25+25) and quick peek
+
+```{python}
+# Use probe_flank so windows match your probe halves (25+25)
+
+jdata = build_junction_anndata(obj, flank=CFG["probe_flank"], require_full=True)
+print(jdata.n_obs, "junction windows (25+25) kept")
+
+# Show the last few to verify parsing/order looks right
+
+display(
+jdata.obs[
+["transcript","junction_index","junction_type","left_kind","right_kind",
+"left_id","right_id","intron_id","length","gc_frac"]
+].tail(10)
+)
+```
+
+# Build EE probes (50-mers) + distributions
+
+```{python}
+ee_probes = build_ee_probe_anndata(
+obj,
+flank=CFG["probe_flank"],
+require_full=True,
+mv_mM=CFG["mv_mM"], dv_mM=CFG["dv_mM"],
+dntp_mM=CFG["dntp_mM"], dna_nM=CFG["dna_nM"]
+)
+print(ee_probes.n_obs, "EE probes (50-mers)")
+
+# Head table
+
+display(
+ee_probes.obs[["transcript","junction_index","left_id","right_id",
+"probe_len","probe_gc_frac","probe_tm_C"]]
+.query("transcript == @TX")
+.sort_values("junction_index")
+.head(10)
+)
+
+# Distributions
+
+plt.figure()
+ee_probes.obs["probe_tm_C"].astype(float).hist(bins=20)
+plt.title("EE 50-mer Tm distribution"); plt.xlabel("Tm (°C)"); plt.ylabel("count"); plt.show()
+
+plt.figure()
+ee_probes.obs["probe_gc_frac"].astype(float).hist(bins=20)
+plt.title("EE 50-mer GC fraction"); plt.xlabel("GC fraction"); plt.ylabel("count"); plt.show()
+```
+
+# EE vs EI competitor Tm + Delta Tm summaries / plots
+
+```{python}
+tmdata = build_ee_vs_ei_tm_anndata(
+obj,
+flank=CFG["probe_flank"],
+require_full=True,
+mv_mM=CFG["mv_mM"], dv_mM=CFG["dv_mM"],
+dntp_mM=CFG["dntp_mM"], dna_nM=CFG["dna_nM"]
+)
+
+# Per-junction Tm plot: EE line (blue), EI1/EI2 markers at same X
+
+_ = plot_tm_by_junction(
+tmdata,
+transcript=TX,
+title=f"EE (blue) vs EI1/EI2 Tm by junction — {TX}"
+)
+
+# ΔTm table + failures under threshold
+
+dtab = delta_table(tmdata, transcript=TX)
+FAIL = CFG["delta_threshold"]
+
+display(
+dtab[["transcript","junction_index","tm_ee","tm_ei1","tm_ei2",
+"delta_ei1","delta_ei2","min_delta","min_delta_src"]]
+.sort_values("junction_index")
+.head(12)
+)
+display(
+dtab[dtab["min_delta"] < FAIL][
+["junction_index","tm_ee","tm_ei1","tm_ei2","delta_ei1","delta_ei2","min_delta","min_delta_src"]
+]
+)
+
+# Plot ΔTm bars (EI1/EI2) + worst-case line and a threshold
+
+_ = plot_delta_by_junction(
+tmdata,
+transcript=TX,
+threshold=FAIL,
+figsize=(14,5),
+width=0.45,
+title=f"ΔTm (EE − EI) by junction — {TX}"
+)
+```
+
+# Probe cross-hybridization sanity checks 
+
+```{python}
+probes_df = probes_from_ee_probes(ee_probes)
+print(len(probes_df), "probes for cross-hyb checks")
+
+pair_df, self_df = analyze_probe_crosshyb(
+probes_df,
+mv_mM=CFG["mv_mM"], dv_mM=CFG["dv_mM"],
+dntp_mM=CFG["dntp_mM"], dna_nM=CFG["dna_nM"]
+)
+
+# Most suspicious pairs by longest complementary segment Tm
+
+display(
+pair_df.sort_values(["lcs_tm","lcs_len"], ascending=[False, False]).head(20)
+)
+
+# If primer3 is installed, these columns will be present
+
+if "p3_tm" in pair_df.columns:
+    display(pair_df.dropna(subset=["p3_tm"]).sort_values("p3_tm", ascending=False).head(15))
+    display(self_df.head(10))
+
+```
+
+# BLAST genome off-target QC  
+
+```{python}
+DB_PREFIX = CFG["db_prefix"]
+check_blast_db(DB_PREFIX)
+
+raw_hits, blast_summary, fasta_path, tsv_path = blast_qc_probes(
+ee_probes,
+db_prefix=DB_PREFIX,
+out_dir="blast_out",
+flank=CFG["probe_flank"],
+min_len_flag=30,
+min_pid_flag=90.0,
+exclude_half_hits=True,
+task="blastn-short",
+max_target_seqs=50,
+max_hsps=50,
+perc_identity=85.0,
+word_size=7,
+dust="no",
+soft_masking="false",
+strand="both",
+num_threads=6
+)
+
+print(f"FASTA written to: {fasta_path}")
+print(f"BLAST TSV written to: {tsv_path}")
+display(blast_summary.head(20))
+
+# Probes with strong off-targets (≥30 nt & ≥90% identity, not just half-probe matches)
+
+suspects = blast_summary[blast_summary["any_strong_hit"]]
+display(suspects)
+
+# Inspect raw alignments of the first suspect
+
+pid = suspects["probe_id"].iloc[0] if len(suspects) else None
+if pid:
+    display(raw_hits[raw_hits["qseqid"] == pid].sort_values(["pident","length","bitscore"], ascending=[False, False, False]).head(20))
+
+```
+
+# Final print out of good QC candidates 
+
+```{python}
+# Final report: EE probe per junction + ΔTm, ΔGC vs EI, cross-hyb flags, genome BLAST flags
+import numpy as np
+import re
+
+# --- Base per-probe table (one EE 50-mer per junction) ---
+base = probes_df.copy()
+
+# Normalize id column name if needed
+if 'probe_id' not in base.columns:
+    id_col = next(
+        (c for c in base.columns if c.lower() in ('id',) or ('probe' in c.lower() and 'id' in c.lower())),
+        None
+    )
+    if id_col:
+        base = base.rename(columns={id_col: 'probe_id'})
+    else:
+        raise KeyError("Could not find a probe id column in probes_df")
+
+# Focus on the chosen transcript (TX)
+if 'transcript' in base.columns:
+    base = base[base['transcript'] == TX].copy()
+
+# Ensure expected columns exist (fill with NaN if missing)
+need_cols = [
+    'probe_id','transcript','junction_index','left_id','right_id',
+    'probe_seq','probe_len','probe_gc_frac','probe_tm_C'
+]
+for c in need_cols:
+    if c not in base.columns:
+        base[c] = np.nan
+
+# --- ΔTm and (if available) ΔGC vs EI competitors ---
+dt = dtab.copy()  # has tm_ee, tm_ei1, tm_ei2, delta_ei1, delta_ei2, min_delta, min_delta_src
+if 'transcript' in dt.columns:
+    dt = dt[dt['transcript'] == TX].copy()
+
+merge_keys = ['transcript','junction_index'] if 'transcript' in base.columns else ['junction_index']
+base = base.merge(
+    dt[['transcript','junction_index','tm_ee','tm_ei1','tm_ei2','delta_ei1','delta_ei2','min_delta','min_delta_src']],
+    on=merge_keys, how='left'
+)
+
+# Try to compute ΔGC vs EI if GC columns/sequences are available
+def _gc_frac(seq):
+    if not isinstance(seq, str) or not seq:
+        return np.nan
+    seq = seq.upper()
+    return (seq.count('G') + seq.count('C')) / len(seq)
+
+# First: see if dtab already carries EI GC columns
+gc_ei1_col = next((c for c in dt.columns if re.search(r'(gc.*ei1|ei1.*gc)', c, re.I)), None)
+gc_ei2_col = next((c for c in dt.columns if re.search(r'(gc.*ei2|ei2.*gc)', c, re.I)), None)
+
+# If not, see if tmdata has EI sequences we can turn into GC
+if not gc_ei1_col or not gc_ei2_col:
+    if hasattr(tmdata, "obs"):
+        tm_obs = tmdata.obs.copy()
+        # Heuristics for possible EI sequence column names
+        ei1_seq_col = next((c for c in tm_obs.columns if re.search(r'(ei1.*seq|seq.*ei1)', c, re.I)), None)
+        ei2_seq_col = next((c for c in tm_obs.columns if re.search(r'(ei2.*seq|seq.*ei2)', c, re.I)), None)
+        if ei1_seq_col and ei2_seq_col:
+            tmp_gc = tm_obs[[ei1_seq_col, ei2_seq_col, 'transcript', 'junction_index']].copy()
+            tmp_gc['gc_ei1_auto'] = tmp_gc[ei1_seq_col].map(_gc_frac)
+            tmp_gc['gc_ei2_auto'] = tmp_gc[ei2_seq_col].map(_gc_frac)
+            # Merge these GC values onto dt (so we can sync on the same keys)
+            dt = dt.merge(tmp_gc[['transcript','junction_index','gc_ei1_auto','gc_ei2_auto']],
+                          on=['transcript','junction_index'], how='left')
+            gc_ei1_col = gc_ei1_col or 'gc_ei1_auto'
+            gc_ei2_col = gc_ei2_col or 'gc_ei2_auto'
+
+# Compute ΔGC if we have anything to compare with
+if 'probe_gc_frac' in base.columns and gc_ei1_col in dt.columns:
+    base = base.merge(
+        dt[merge_keys + [gc_ei1_col, gc_ei2_col]],
+        on=merge_keys, how='left'
+    )
+    base['delta_gc_ei1'] = base['probe_gc_frac'].astype(float) - base[gc_ei1_col].astype(float)
+    base['delta_gc_ei2'] = base['probe_gc_frac'].astype(float) - base[gc_ei2_col].astype(float)
+else:
+    base['delta_gc_ei1'] = np.nan
+    base['delta_gc_ei2'] = np.nan
+
+# --- Cross-hybridization between probes (pair_df → per-probe max risk) ---
+# We’ll summarize each probe’s worst-case (max) lcs_tm / p3_tm across all pairings.
+CROSS_STRONG = 48.0  # tweak if you like
+CROSS_WEAK   = 40.0  # tweak if you like
+
+base['crosshyb_tm_proxy'] = np.nan
+base['crosshyb_strong'] = False
+base['crosshyb_any'] = False
+for addcol in ('lcs_tm','lcs_len','p3_tm'):
+    if addcol not in base.columns:
+        base[addcol] = np.nan
+
+if isinstance(pair_df, pd.DataFrame) and len(pair_df):
+    # try common id column name pairs
+    id_pairs = [
+        ('probe_id_1','probe_id_2'),
+        ('probe_id_a','probe_id_b'),
+        ('probe_id_A','probe_id_B'),
+        ('probe1','probe2'),
+        ('id1','id2'),
+        ('q_id','t_id'),
+    ]
+    id_pair = next(((a,b) for a,b in id_pairs if a in pair_df.columns and b in pair_df.columns), None)
+    if id_pair:
+        a,b = id_pair
+        agg_map = {'lcs_tm':'max','lcs_len':'max'}
+        if 'p3_tm' in pair_df.columns:
+            agg_map['p3_tm'] = 'max'
+        g_a = pair_df.groupby(a).agg(agg_map).rename_axis('probe_id').reset_index()
+        g_b = pair_df.groupby(b).agg(agg_map).rename_axis('probe_id').reset_index()
+        cross = (pd.concat([g_a,g_b])
+                   .groupby('probe_id').max()
+                   .reset_index())
+        # Proxy = max of lcs_tm and p3_tm (if available)
+        if 'p3_tm' in cross.columns:
+            cross['crosshyb_tm_proxy'] = cross[['lcs_tm','p3_tm']].max(axis=1)
+        else:
+            cross['crosshyb_tm_proxy'] = cross['lcs_tm']
+        cross['crosshyb_strong'] = cross['crosshyb_tm_proxy'] >= CROSS_STRONG
+        cross['crosshyb_any']    = cross['crosshyb_tm_proxy'] >= CROSS_WEAK
+
+        base = base.merge(
+            cross[['probe_id','lcs_tm','lcs_len','crosshyb_tm_proxy','crosshyb_strong','crosshyb_any'] + (['p3_tm'] if 'p3_tm' in cross.columns else [])],
+            on='probe_id', how='left', suffixes=('','_x')
+        )
+        # prefer merged values where present
+        for c in ['lcs_tm','lcs_len','p3_tm','crosshyb_tm_proxy','crosshyb_strong','crosshyb_any']:
+            if c+'_x' in base.columns:
+                base[c] = base[c].combine_first(base[c+'_x'])
+                base.drop(columns=[c+'_x'], inplace=True, errors='ignore')
+
+# --- Genome BLAST off-targets (contiguous hits ≥30nt & ≥90% id) ---
+# Note: because EE 50-mers span a splice junction, any contiguous strong hit in the genome
+#       is, by construction, an *off-target* (not the intended junction).
+blast = blast_summary.copy()
+
+# Normalize id column name
+if 'probe_id' not in blast.columns and 'qseqid' in blast.columns:
+    blast = blast.rename(columns={'qseqid': 'probe_id'})
+
+# Try to rely on summary columns if present; otherwise compute from raw_hits.
+num_col = next((c for c in blast.columns if re.search(r'^(?:n|num).*strong.*hits?$', c, re.I)), None)
+any_col = 'any_strong_hit' if 'any_strong_hit' in blast.columns else None
+
+if not num_col or not any_col:
+    if isinstance(raw_hits, pd.DataFrame) and len(raw_hits):
+        strong = raw_hits[(raw_hits['length'] >= 30) & (raw_hits['pident'] >= 90.0)].copy()
+        # count & best example per probe
+        counts = strong.groupby('qseqid').size().rename('genome_num_strong_hits').reset_index().rename(columns={'qseqid':'probe_id'})
+        best = (strong.sort_values(['qseqid','pident','length','bitscore'], ascending=[True, False, False, False])
+                      .groupby('qseqid').head(1)
+                      .rename(columns={'qseqid':'probe_id'}))
+        blast = counts.merge(best[['probe_id','sseqid','pident','length','bitscore']], on='probe_id', how='left')
+        blast['genome_any_strong_hit'] = blast['genome_num_strong_hits'] > 0
+    else:
+        blast = pd.DataFrame(columns=['probe_id','genome_num_strong_hits','genome_any_strong_hit'])
+else:
+    blast = blast.rename(columns={num_col: 'genome_num_strong_hits'})
+    if any_col != 'genome_any_strong_hit':
+        blast = blast.rename(columns={any_col: 'genome_any_strong_hit'})
+
+# Merge BLAST summary onto base
+base = base.merge(blast, on='probe_id', how='left')
+
+# --- Select & order final columns ---
+final_cols = [
+    'probe_id','transcript','junction_index','left_id','right_id','probe_seq',
+    'probe_len','probe_gc_frac','probe_tm_C',
+    'tm_ee','tm_ei1','tm_ei2','delta_ei1','delta_ei2','min_delta','min_delta_src',
+    'delta_gc_ei1','delta_gc_ei2',
+    'crosshyb_tm_proxy','lcs_tm','lcs_len'
+] + (['p3_tm'] if 'p3_tm' in base.columns else []) + [
+    'crosshyb_any','crosshyb_strong',
+    'genome_any_strong_hit','genome_num_strong_hits'
+] + [c for c in ['sseqid','top_sseqid','top_hit_sseqid'] if c in base.columns]
+
+final = base.loc[:, [c for c in final_cols if c in base.columns]].copy()
+
+# --- Save CSV ---
+out_csv = "ee_probe_final_report.csv"
+final.to_csv(out_csv, index=False)
+print(f"Saved: {out_csv}  (rows: {len(final)})")
+display(final.head(20))
+
+```
